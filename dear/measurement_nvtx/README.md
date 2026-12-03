@@ -132,3 +132,23 @@ reports/                 每个 rank 的 nsys 报告及 hostfile
 每个节点的 CLI 解压发生在作业内，节点数读取实际 `SLURM_NNODES`，不再写死为两个节点。新入口只支持每节点一个 rank、一张 GPU，MPI rank 数从节点数推导，无需再单独维护 `NWORKERS`。
 
 本地修改需同步到服务器后再提交；修改本地归档 TXT 不会改变服务器任务。学习率 `5e-5`、AdamW `eps=1e-6` 仍来自现有训练源码，本 conf 没有伪造不可生效的学习率参数。
+
+### AG 提前提交实验
+
+当前源码默认 `DEAR_AG_SUBMIT_MODE=all`：在 `_bp_barrier()` 完成 P/Q 布局准备、设置 RS→AG 依赖后，将本批各组 AG 按 `0..num_groups-1` 入队。AG 仍在单一通信流中顺序执行；前向 hook 只为计算流安排对应组完成事件的等待，随后按原顺序解码、更新参数并前向，不再逐组启动后续 AG。
+
+此模式要求 `event_sync = 1`、当前单流 `CommReduceScatter` 和支持事件等待的 `comm_core`。不满足条件会报错，不会悄悄退回整队主机同步。各组等待均已入队后才清理事件；新批次开始前检查旧 handles 已清理。refresh step 仍走原来的 refresh 路径。输入、P/Q 因子、布局、通信尺寸和解码/优化器公式不因调度改变。
+
+在服务器同步并验证新源码后，沿用现有入口进行对照：
+
+```bash
+# 默认：barrier 中提前入队全部 AG
+bash submit.sh experiment.conf
+
+# 对照：原来的前向 hook 中逐组启动 AG
+DEAR_AG_SUBMIT_MODE=hook bash submit.sh experiment.conf
+```
+
+现有 Slurm/MPI 链路显式透传此变量，rank0 日志输出 `[AG schedule] submit_mode=... event_sync=...`。所有 rank 必须选择相同模式；不要在同一个作业内混用。对照时保持其他训练和采集参数一致。
+
+本地调度回归见 `tests/test_ag_submission.py`：直接执行生产调度方法，使用确定性队列检查 RS fence、AG 组序、逐组等待、乱序 hook、事件清理、缺失 handle、P/Q 视图和 refresh 路径。它不验证真实 NCCL 传输、张量数值或吞吐；上线前仍需 GPU 短测和原路径数值对照。性能测试关闭强制同步探针（`DEAR_OVERLAP_NEEDS_SYNC=0`），主结果使用无 Nsight 训练计时。

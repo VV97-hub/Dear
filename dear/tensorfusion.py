@@ -464,6 +464,7 @@ class CommReduceScatter:
     def __init__(self, tensor_names=None, op=CollectiveOp.REDUCE_SCATTER):
         self._tensor_names = tensor_names
         nstreams = 1
+        self._nstreams = nstreams
         self.merged_comm = Communicator(nstreams)
         self._current_stream = torch.cuda.current_stream()
         self.op = op
@@ -520,7 +521,7 @@ class CommReduceScatter:
 
     @helix_nvtx.annotate('rs_ag_wait_enqueue', ('handle',))
     def wait_event_from(self, producer_comm, handle):
-        if handle is None:
+        if handle is None or handle not in producer_comm._handles_by_name.values():
             return False
         if hasattr(self.merged_comm, 'waitEvent'):
             self.merged_comm.waitEvent(producer_comm.merged_comm, handle)
@@ -529,7 +530,7 @@ class CommReduceScatter:
 
     @helix_nvtx.annotate('ag_compute_wait_enqueue', ('handle',))
     def wait_event_on_current_stream(self, handle):
-        if handle is None:
+        if handle is None or handle not in self._handles_by_name.values():
             return False
         if hasattr(self.merged_comm, 'waitEventOnCurrentStream'):
             self.merged_comm.waitEventOnCurrentStream(handle)

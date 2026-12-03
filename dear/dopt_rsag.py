@@ -697,6 +697,12 @@ class _DistributedOptimizer(torch.optim.Optimizer):
         self._active_compression_factor = None
         self._step_update_done = False
         self._event_sync_enabled = os.environ.get('DEAR_EVENT_SYNC', '1') == '1'
+        self._ag_submit_mode = os.environ.get('DEAR_AG_SUBMIT_MODE', 'all')
+        if self._ag_submit_mode not in ('all', 'hook'):
+            raise ValueError('DEAR_AG_SUBMIT_MODE must be all or hook')
+        if rank() == 0:
+            print('[AG schedule] submit_mode=%s event_sync=%d' % (
+                self._ag_submit_mode, int(self._event_sync_enabled)), flush=True)
         self._comm_stats_output_path = os.environ.get('DEAR_COMM_STATS_OUTPUT', '')
         self._comm_stats_every = max(1, int(os.environ.get('DEAR_COMM_STATS_EVERY', '1')))
         self._comm_stats_logged = set()
@@ -756,6 +762,7 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 self._generate_groups_with_threshold() # 按照通信量大小分组
             else:
                 self._generate_groups_with_nearby_layers() # 按照组顺序分组
+            self._ag_wait_enqueued = [False] * self._num_groups
 
     def _generate_groups_with_nearby_layers(self):
         """
@@ -1750,12 +1757,17 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 # 等待上一组AG同步完成（Group0的AG是由step函数发起的）
                 ag_wait_start = time.perf_counter()
                 ag_handle = self._ag_group_handles[group_idx]
+                if ag_handle is None:
+                    raise RuntimeError('AG group %d has not been submitted' % group_idx)
                 event_wait_issued = (
                     self._event_sync_enabled
                     and all_gather_comm.wait_event_on_current_stream(ag_handle)
                 )
                 if not event_wait_issued:
+                    if self._ag_submit_mode == 'all':
+                        raise RuntimeError('Eager AG requires a live completion event for group %d' % group_idx)
                     all_gather_comm.synchronize()
+                self._ag_wait_enqueued[group_idx] = True
                 self._overlap_profiler.note_ag_wait(
                     start_ts=ag_wait_start,
                     end_ts=time.perf_counter(),
@@ -1766,11 +1778,15 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 # torch.cuda.current_stream().synchronize()
                 # print("Rank %d: Step %d, AllGather group %d time: %.10f sec" % (rank(), self._num_steps, group_idx, ag_time))
                 
-                # 发起下一轮的AG通信
+                # The legacy mode launches one group ahead from forward hooks.
                 self._module_group_flags[group_idx] = 1  # done
-                if group_idx < self._num_groups - 1 and self._module_group_flags[group_idx+1] == 0:
+                if (self._ag_submit_mode == 'hook'
+                        and group_idx < self._num_groups - 1
+                        and self._module_group_flags[group_idx+1] == 0):
                     self._allgather_one_group(group_idx+1)
-                elif self._event_sync_enabled and group_idx == self._num_groups - 1:
+                # Runtime module order need not equal registration/group order.
+                # Destroy events only after every consumer wait has been issued.
+                if self._event_sync_enabled and all(self._ag_wait_enqueued):
                     all_gather_comm.clear_synchronized()
                     self._ag_group_handles = [None] * self._num_groups
             # update params for this module
@@ -2019,6 +2035,8 @@ class _DistributedOptimizer(torch.optim.Optimizer):
     
     @helix_nvtx.annotate('ag_schedule', ('group_idx',))
     def _allgather_one_group(self, group_idx):
+        if self._ag_group_handles[group_idx] is not None:
+            raise RuntimeError('AG group %d was already submitted' % group_idx)
         if self._active_compression_factor is not None:
             pad_view, shard_view = self._compression_group_buffer_views_for_factor(
                 self._active_compression_factor, group_idx
@@ -2043,6 +2061,21 @@ class _DistributedOptimizer(torch.optim.Optimizer):
         self._ag_group_handles[group_idx] = handle
         return handle
 
+    def _validate_eager_ag(self):
+        if self._ag_submit_mode != 'all':
+            return
+        if not self._event_sync_enabled:
+            raise RuntimeError('DEAR_AG_SUBMIT_MODE=all requires DEAR_EVENT_SYNC=1; use hook for the legacy path')
+        for name, communication in (('RS', reduce_scatter_comm), ('AG', all_gather_comm)):
+            if communication._nstreams != 1 or not communication._event_sync_enabled:
+                raise RuntimeError('Eager AG requires one event-synchronized %s stream' % name)
+        backend = all_gather_comm.merged_comm
+        if not all(hasattr(backend, method) for method in
+                   ('waitEvent', 'waitEventOnCurrentStream', 'clearEvents')):
+            raise RuntimeError('Eager AG requires comm_core event-wait support')
+        if any(handle is not None for handle in self._ag_group_handles):
+            raise RuntimeError('Previous AG consumer waits are incomplete; refusing to reuse buffers/events')
+
     """"    上面改为了压缩版
     def _allgather_one_group(self, group_idx):
         # Apply allgather on one group
@@ -2056,9 +2089,10 @@ class _DistributedOptimizer(torch.optim.Optimizer):
     @helix_nvtx.annotate('rs_to_ag', ())
     def _bp_barrier(self):
         """
-        Synchronize the reduce-scatter operations and start the all-gather on the first group.
+        Fence reduce-scatter and enqueue all AG groups (or legacy group zero).
         """
         # 计时（所有 reduce-scatter 通信 + 被 overlap 剩下的尾巴）  = RS_total_time − backward_overlap_time
+        self._validate_eager_ag()
         self._step_update_done = False
         # 所有RS的同步操作
         rs_sync_start = time.perf_counter()
@@ -2113,9 +2147,15 @@ class _DistributedOptimizer(torch.optim.Optimizer):
             self._active_compression_factor = None
             self._active_update_norm_group_sums = None
         
-        # 第一次调用AG 立即调用group0的AG通信
+        # All ranks enqueue the same group order. The single AG stream inherits
+        # the RS fence above; per-group consumer waits stay in forward hooks.
         self._ag_group_handles = [None] * self._num_groups
-        self._allgather_one_group(group_idx=0)
+        self._ag_wait_enqueued = [False] * self._num_groups
+        if self._ag_submit_mode == 'all':
+            for group_idx in range(self._num_groups):
+                self._allgather_one_group(group_idx)
+        else:
+            self._allgather_one_group(group_idx=0)
         #if rank() == 0:
             #print("param group flags:", self._param_group_flags)
             #print("module group flags:", self._module_group_flags)

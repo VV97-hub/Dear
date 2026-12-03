@@ -19,6 +19,16 @@ spec.loader.exec_module(launcher)
 
 
 class ConfigSubmitTests(unittest.TestCase):
+    def test_ag_submission_mode_is_explicitly_forwarded_to_workers(self):
+        for mode in ('all', 'hook'):
+            with patch.dict(os.environ, dict(SLURM_JOB_ID='AG_TEST', DEAR_AG_SUBMIT_MODE=mode)):
+                effective = launcher.job_environment(self.c, HERE/'experiment.conf', '/result')
+            self.assertEqual(effective['DEAR_AG_SUBMIT_MODE'], mode)
+            effective['HELIX_HOSTFILE']='/hosts'
+            command=launcher.mpi_command(self.c,effective)
+            index=command.index('DEAR_AG_SUBMIT_MODE')
+            self.assertEqual(command[index-1],'-x')
+
     def setUp(self):
         self.c = launcher.load_config(HERE/'experiment.conf')
 

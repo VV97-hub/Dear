@@ -185,6 +185,22 @@ class RuntimeSemanticsTests(unittest.TestCase):
                 current=(ROOT/relative).read_text(encoding='utf-8')
                 before=StripAnnotations().visit(ast.parse(original))
                 after=StripAnnotations().visit(ast.parse(current))
+                # AG scheduling is deliberately different now. All other method
+                # bodies remain compared to the mature numeric baseline; the
+                # excluded scheduling paths execute in test_ag_submission.py.
+                changed = {
+                    '_DistributedOptimizer': {
+                        '__init__', '_forward_pre_hook', '_allgather_one_group',
+                        '_bp_barrier', '_validate_eager_ag'},
+                    'CommReduceScatter': {
+                        '__init__', 'wait_event_from', 'wait_event_on_current_stream'},
+                }
+                for tree in (before, after):
+                    for cls in tree.body:
+                        if isinstance(cls, ast.ClassDef) and cls.name in changed:
+                            cls.body = [method for method in cls.body if not (
+                                isinstance(method, ast.FunctionDef)
+                                and method.name in changed[cls.name])]
                 self.assertEqual(ast.dump(before),ast.dump(after))
                 ast.parse(current,feature_version=8)
 

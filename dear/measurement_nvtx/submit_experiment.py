@@ -253,6 +253,9 @@ def submit(config_path, dry_run):
 
 def job_environment(c, path, run_dir):
     env = os.environ.copy()
+    env.setdefault('DEAR_AG_SUBMIT_MODE', 'all')
+    if env['DEAR_AG_SUBMIT_MODE'] not in ('all', 'hook'):
+        raise ValueError('DEAR_AG_SUBMIT_MODE must be all or hook')
     root = Path(c['paths']['project_root'])
     run_dir = Path(run_dir)
     cap = c['capture']
@@ -310,7 +313,7 @@ def mpi_command(c, env):
         command.extend(['--mca', 'btl_tcp_if_include', env['HELIX_MPI_TCP_IF_INCLUDE']])
     for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'HELIX_NVTX', 'HELIX_REPORT_DIR', 'NSYS_BIN',
                 'HELIX_NSYS_TRACE', 'HELIX_NSYS_SAMPLE',
-                'DEAR_EVENT_SYNC', 'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
+                'DEAR_EVENT_SYNC', 'DEAR_AG_SUBMIT_MODE', 'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
                 'NCCL_IB_GID_INDEX', 'NCCL_IB_DISABLE', 'NCCL_DEBUG', 'NCCL_LAUNCH_MODE',
                 'UCX_MEMTYPE_CACHE', 'UCX_WARN_UNUSED_ENV_VARS', 'SLURM_JOB_ID', 'PYTHONUNBUFFERED'):
         if key in env:
