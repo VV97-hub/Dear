@@ -135,6 +135,8 @@ reports/                 每个 rank 的 nsys 报告及 hostfile
 
 ### AG 提前提交实验
 
+在 `experiment.conf` 的 `[runtime]` 设置 `ag_submit_mode = all`（集中入队）或 `hook`（旧路径），然后统一执行 `bash submit.sh experiment.conf`。显式 conf 值优先于同名环境变量；旧 conf 省略或留空此项时，仍读取 `DEAR_AG_SUBMIT_MODE`，未设置则为 `all`。`all` 要求 `event_sync = 1`，配置校验会在提交前检查。dry-run 显示最终生效模式；Slurm/MPI 透传至所有 rank。
+
 当前源码默认 `DEAR_AG_SUBMIT_MODE=all`：在 `_bp_barrier()` 完成 P/Q 布局准备、设置 RS→AG 依赖后，将本批各组 AG 按 `0..num_groups-1` 入队。AG 仍在单一通信流中顺序执行；前向 hook 只为计算流安排对应组完成事件的等待，随后按原顺序解码、更新参数并前向，不再逐组启动后续 AG。
 
 此模式要求 `event_sync = 1`、当前单流 `CommReduceScatter` 和支持事件等待的 `comm_core`。不满足条件会报错，不会悄悄退回整队主机同步。各组等待均已入队后才清理事件；新批次开始前检查旧 handles 已清理。refresh step 仍走原来的 refresh 路径。输入、P/Q 因子、布局、通信尺寸和解码/优化器公式不因调度改变。
@@ -145,8 +147,8 @@ reports/                 每个 rank 的 nsys 报告及 hostfile
 # 默认：barrier 中提前入队全部 AG
 bash submit.sh experiment.conf
 
-# 对照：原来的前向 hook 中逐组启动 AG
-DEAR_AG_SUBMIT_MODE=hook bash submit.sh experiment.conf
+# 对照：将 conf 的 [runtime] ag_submit_mode 改为 hook 后提交
+bash submit.sh experiment.conf
 ```
 
 现有 Slurm/MPI 链路显式透传此变量，rank0 日志输出 `[AG schedule] submit_mode=... event_sync=...`。所有 rank 必须选择相同模式；不要在同一个作业内混用。对照时保持其他训练和采集参数一致。

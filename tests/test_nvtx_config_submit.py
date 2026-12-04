@@ -21,13 +21,32 @@ spec.loader.exec_module(launcher)
 class ConfigSubmitTests(unittest.TestCase):
     def test_ag_submission_mode_is_explicitly_forwarded_to_workers(self):
         for mode in ('all', 'hook'):
-            with patch.dict(os.environ, dict(SLURM_JOB_ID='AG_TEST', DEAR_AG_SUBMIT_MODE=mode)):
+            self.c['runtime']['ag_submit_mode'] = mode
+            opposite = 'hook' if mode == 'all' else 'all'
+            with patch.dict(os.environ, dict(SLURM_JOB_ID='AG_TEST', DEAR_AG_SUBMIT_MODE=opposite)):
                 effective = launcher.job_environment(self.c, HERE/'experiment.conf', '/result')
             self.assertEqual(effective['DEAR_AG_SUBMIT_MODE'], mode)
             effective['HELIX_HOSTFILE']='/hosts'
             command=launcher.mpi_command(self.c,effective)
             index=command.index('DEAR_AG_SUBMIT_MODE')
             self.assertEqual(command[index-1],'-x')
+
+    def test_ag_mode_config_validation_and_legacy_environment_fallback(self):
+        text = (HERE/'experiment.conf').read_text(encoding='utf-8')
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp)/'old.conf'
+            conf.write_text(text.replace('ag_submit_mode = all\n', ''), encoding='utf-8')
+            for mode in ('all', 'hook'):
+                with patch.dict(os.environ, DEAR_AG_SUBMIT_MODE=mode, SLURM_JOB_ID='AG_TEST'):
+                    c = launcher.load_config(conf)
+                    self.assertEqual(launcher.job_environment(c, conf, '/result')['DEAR_AG_SUBMIT_MODE'], mode)
+        for mode, sync, valid in [('all', True, True), ('hook', False, True), ('all', False, False), ('typo', True, False)]:
+            c = copy.deepcopy(self.c)
+            c['runtime'].update(ag_submit_mode=mode, event_sync=sync)
+            if valid:
+                launcher.validate(c)
+            else:
+                with self.assertRaises(ValueError): launcher.validate(c)
 
     def setUp(self):
         self.c = launcher.load_config(HERE/'experiment.conf')

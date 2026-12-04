@@ -26,12 +26,13 @@ SCHEMA = {
                        stable_rank_levels=str, update_norm_stable_tol=float,
                        update_norm_critical_tol=float, update_norm_patience=int,
                        update_norm_smoothing=float, update_norm_debug_every=int),
-    'runtime': dict(event_sync=bool, fp16=bool, rdma=bool, mgwfbp=bool,
+    'runtime': dict(event_sync=bool, ag_submit_mode=str, fp16=bool, rdma=bool, mgwfbp=bool,
                     asc=bool, nccl_debug=str),
     'capture': dict(nsys_enabled=bool, nvtx_enabled=bool, autograd=bool,
                     start_step=int, steps=int, tail_steps=int, trace=str, sample=str),
 }
 OPTIONAL_FIELDS = {'job': {'cpus_per_task', 'nodelist', 'exclude'}}
+OPTIONAL_DEFAULTS = {'runtime': {'ag_submit_mode': ''}}
 
 
 def absolute(value, base):
@@ -50,12 +51,17 @@ def load_config(path):
         raise ValueError('配置分组必须是：' + ', '.join(SCHEMA))
     result = {}
     for section, fields in SCHEMA.items():
-        missing = set(fields) - set(parser[section]) - OPTIONAL_FIELDS.get(section, set())
+        missing = (set(fields) - set(parser[section]) - OPTIONAL_FIELDS.get(section, set())
+                   - set(OPTIONAL_DEFAULTS.get(section, {})))
         extra = set(parser[section]) - set(fields)
         if missing or extra:
             raise ValueError('[%s] 缺少 %s；未知参数 %s' % (section, sorted(missing), sorted(extra)))
         result[section] = {}
         for key, kind in fields.items():
+            if key in OPTIONAL_DEFAULTS.get(section, {}):
+                default = OPTIONAL_DEFAULTS[section][key]
+                result[section][key] = kind(parser.get(section, key, fallback=default).strip() or default)
+                continue
             if key in OPTIONAL_FIELDS.get(section, set()):
                 raw = parser.get(section, key, fallback='').strip()
                 omitted = not raw or (key == 'cpus_per_task' and raw.lower() == 'auto')
@@ -74,6 +80,7 @@ def load_config(path):
 
 
 def validate(c):
+    effective_ag_mode(c)
     j, t, p, cap = (c[k] for k in ('job', 'training', 'compression', 'capture'))
     if j['nodes'] < 2 or j['gpus_per_node'] != 1:
         raise ValueError('当前入口支持至少两个节点、每节点一个 rank 和一张 GPU。')
@@ -215,6 +222,7 @@ def preview(c, run_dir, config_path):
                 shown = int(value) if isinstance(value, bool) else value
             print('%s = %s' % (key, shown))
     cap, t = c['capture'], c['training']
+    print('\nAG submit mode（最终生效）: ' + effective_ag_mode(c))
     print('\n总训练调用：%d；rank 数：%d；全局 batch：%d' %
           (total_steps(c), c['job']['nodes'], c['job']['nodes'] * t['batch_size']))
     if cap['nsys_enabled']:
@@ -251,11 +259,19 @@ def submit(config_path, dry_run):
     print('报告：' + str(run_dir/'reports'))
 
 
+def effective_ag_mode(c):
+    # Explicit conf wins; omitted legacy configs retain the environment switch.
+    mode = c['runtime'].get('ag_submit_mode') or os.environ.get('DEAR_AG_SUBMIT_MODE', 'all')
+    if mode not in ('all', 'hook'):
+        raise ValueError('runtime.ag_submit_mode / DEAR_AG_SUBMIT_MODE must be all or hook')
+    if mode == 'all' and not c['runtime']['event_sync']:
+        raise ValueError('ag_submit_mode=all requires event_sync=1')
+    return mode
+
+
 def job_environment(c, path, run_dir):
     env = os.environ.copy()
-    env.setdefault('DEAR_AG_SUBMIT_MODE', 'all')
-    if env['DEAR_AG_SUBMIT_MODE'] not in ('all', 'hook'):
-        raise ValueError('DEAR_AG_SUBMIT_MODE must be all or hook')
+    env['DEAR_AG_SUBMIT_MODE'] = effective_ag_mode(c)
     root = Path(c['paths']['project_root'])
     run_dir = Path(run_dir)
     cap = c['capture']
