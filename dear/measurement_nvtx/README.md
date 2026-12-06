@@ -133,6 +133,52 @@ reports/                 每个 rank 的 nsys 报告及 hostfile
 
 本地修改需同步到服务器后再提交；修改本地归档 TXT 不会改变服务器任务。学习率 `5e-5`、AdamW `eps=1e-6` 仍来自现有训练源码，本 conf 没有伪造不可生效的学习率参数。
 
+### 第一阶段 CUDA Graph：模块内解码、平均、AdamW
+
+`[runtime] forward_update_graph = off` 为默认原路径。设置 `module` 时，要求 `ag_submit_mode = all`、`event_sync = 1`，以及 `[compression] compressor = halfrankk`、`rank_schedule = fixed`、`refresh_k = 0`。其他训练、Nsight窗口参数不自动改变。仍用 `bash submit.sh experiment.conf --dry-run` 检查和 `bash submit.sh experiment.conf` 提交。
+
+每个前向模块沿用原有 AG 完成事件等待，随后重放连续的因子装载/解码 → 梯度平均 → AdamW更新；模型前向、BP、编码与NCCL不在图内。P/Q各建一个缓存。压缩预热期间仍走原更新路径；第一次使用每个模块/因子时建图，建议观测窗口安排在这两轮建图之后。
+
+AdamW的Python整数step在每次成功提交重放后逐参数递增，bias correction仍按原Python公式在重放前计算，系数用固定GPU缓冲区读取，每模块一次异步H2D更新。两个固定pinned host槽及完成事件防止异步拷贝尚未完成时被CPU覆写。此方式仍保留部分CPU准备成本，并非捕获了CPU逻辑。GPU更新采用含动态系数的addcmul_，需要以容差比较数值，不能保证逐位一致。
+
+建图前有一次设备同步；预热仅操作参数、动量、因子、输入的副本，捕获本身不执行数值更新，不会多走AdamW步。系数传输及重放沿用同一计算流，故继承AG等待。适用范围为连续CUDA FP32参数、固定形状/压缩秩与AdamW超参数；指针、布局或超参数变化会明确报错，不静默回退。图可能增加显存占用；首次建图耗时不是稳态重放性能。
+
+日志有 `[Forward graph] mode=...` 和逐模块的 `captured` 记录。NVTX外层为 `forward_graph_capture` / `forward_graph_replay`；内部CPU注解只在预热/捕获时运行，不会随GPU图重放，当前分析脚本不能沿用逐CPU启动关联来准确拆分图内解码和优化器阶段。GPU时间线可查看具体kernel；细分图节点需另核查Nsight图追踪设置。
+
+数值验证（不需要comm_core、MPI、BERT或数据集）：在仓库根目录执行 `python -m unittest discover -s tests -p test_forward_update_graph.py`。有PyTorch可执行CPU对照；有CUDA可执行真实捕获、P/Q交替、多步step与动量对照。完整分布式训练吞吐和收敛需另测。
+
+当前 BERT DataLoader 使用 `persistent_workers=True`、`pin_memory=False`：前者在数据迭代器耗尽后复用 worker，减少重复 fork 和初始化；后者避免后台 pin-memory 线程在默认 global 捕获期间调用 CUDA API。Graph 系数使用的两个 pinned host 槽仍然保留。关闭 Graph 开关不会自动恢复这两项 DataLoader 设置。
+
+复用已完成的短测时，编辑现有 `experiment.conf` 中相应字段（以下不是完整配置文件）：
+
+```ini
+[training]
+num_warmup_batches = 10
+num_batches_per_iter = 10
+num_iters = 120
+loss_log_every = 500
+
+[compression]
+rank = 8
+rank_schedule = fixed
+warmup = 100
+refresh_k = 0
+
+[runtime]
+forward_update_graph = module
+ag_submit_mode = all
+event_sync = 1
+
+[capture]
+nsys_enabled = 0
+nvtx_enabled = 0
+autograd = 0
+```
+
+随后在 `measurement_nvtx` 目录执行 `bash submit.sh experiment.conf --dry-run` 检查，再执行 `bash submit.sh experiment.conf` 提交。需要采集 GPU 时间线时，将 `loss_log_every=0`、`nsys_enabled=1`、`nvtx_enabled=1`、`autograd=1`，并设置建图完成后的 capture 窗口；例如上述短测使用 `start_step=501`、`steps=8`、`tail_steps=1`。配置默认仍为 Graph 关闭，不自动覆盖原训练参数。
+
+四节点训练 job1416201（模块图）、job1417309（另启用 persistent workers）及 job1418299（关闭采集、稀疏输出 loss）均已完成 120 个 Iter。最后一次仅记录 rank0 的 3 个 loss，未见非有限值；不同节点和采集设置不能构成严格的性能 A/B，稀疏 loss 也不能替代多步 GPU 数值等价测试。测试脚本在无 PyTorch/CUDA 时会明确跳过相应检查，应查看 skipped 数量。
+
 ### AG 提前提交实验
 
 在 `experiment.conf` 的 `[runtime]` 设置 `ag_submit_mode = all`（集中入队）或 `hook`（旧路径），然后统一执行 `bash submit.sh experiment.conf`。显式 conf 值优先于同名环境变量；旧 conf 省略或留空此项时，仍读取 `DEAR_AG_SUBMIT_MODE`，未设置则为 `all`。`all` 要求 `event_sync = 1`，配置校验会在提交前检查。dry-run 显示最终生效模式；Slurm/MPI 透传至所有 rank。

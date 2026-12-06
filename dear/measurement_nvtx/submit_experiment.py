@@ -26,13 +26,13 @@ SCHEMA = {
                        stable_rank_levels=str, update_norm_stable_tol=float,
                        update_norm_critical_tol=float, update_norm_patience=int,
                        update_norm_smoothing=float, update_norm_debug_every=int),
-    'runtime': dict(event_sync=bool, ag_submit_mode=str, fp16=bool, rdma=bool, mgwfbp=bool,
+    'runtime': dict(event_sync=bool, ag_submit_mode=str, forward_update_graph=str, fp16=bool, rdma=bool, mgwfbp=bool,
                     asc=bool, nccl_debug=str),
     'capture': dict(nsys_enabled=bool, nvtx_enabled=bool, autograd=bool,
                     start_step=int, steps=int, tail_steps=int, trace=str, sample=str),
 }
 OPTIONAL_FIELDS = {'job': {'cpus_per_task', 'nodelist', 'exclude'}}
-OPTIONAL_DEFAULTS = {'runtime': {'ag_submit_mode': ''}}
+OPTIONAL_DEFAULTS = {'runtime': {'ag_submit_mode': '', 'forward_update_graph': 'off'}}
 
 
 def absolute(value, base):
@@ -81,6 +81,13 @@ def load_config(path):
 
 def validate(c):
     effective_ag_mode(c)
+    graph_mode = c['runtime'].get('forward_update_graph', 'off')
+    if graph_mode not in ('off', 'module'):
+        raise ValueError('runtime.forward_update_graph must be off or module')
+    if graph_mode == 'module':
+        if (effective_ag_mode(c) != 'all' or c['compression']['compressor'] != 'halfrankk'
+                or c['compression']['rank_schedule'] != 'fixed' or c['compression']['refresh_k'] != 0):
+            raise ValueError('forward_update_graph=module requires all AG, halfrankk, fixed rank, refresh_k=0')
     j, t, p, cap = (c[k] for k in ('job', 'training', 'compression', 'capture'))
     if j['nodes'] < 2 or j['gpus_per_node'] != 1:
         raise ValueError('当前入口支持至少两个节点、每节点一个 rank 和一张 GPU。')
@@ -184,6 +191,8 @@ def preflight(c, submitting=False):
     required = [root/'dear/bert_benchmark.py', root/'dear/helix_capture.py',
                 root/'dear/bert-base-uncased-local', root/'dear/wikitext-local',
                 Path(c['paths']['env_script'])]
+    if c['runtime'].get('forward_update_graph', 'off') == 'module':
+        required.append(root/'dear/forward_update_graph.py')
     for p in required:
         if not p.exists():
             raise ValueError('缺少文件或数据目录：' + str(p))
@@ -272,6 +281,7 @@ def effective_ag_mode(c):
 def job_environment(c, path, run_dir):
     env = os.environ.copy()
     env['DEAR_AG_SUBMIT_MODE'] = effective_ag_mode(c)
+    env['DEAR_FORWARD_UPDATE_GRAPH'] = c['runtime'].get('forward_update_graph', 'off')
     root = Path(c['paths']['project_root'])
     run_dir = Path(run_dir)
     cap = c['capture']
@@ -329,7 +339,7 @@ def mpi_command(c, env):
         command.extend(['--mca', 'btl_tcp_if_include', env['HELIX_MPI_TCP_IF_INCLUDE']])
     for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'HELIX_NVTX', 'HELIX_REPORT_DIR', 'NSYS_BIN',
                 'HELIX_NSYS_TRACE', 'HELIX_NSYS_SAMPLE',
-                'DEAR_EVENT_SYNC', 'DEAR_AG_SUBMIT_MODE', 'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
+                'DEAR_EVENT_SYNC', 'DEAR_AG_SUBMIT_MODE', 'DEAR_FORWARD_UPDATE_GRAPH', 'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
                 'NCCL_IB_GID_INDEX', 'NCCL_IB_DISABLE', 'NCCL_DEBUG', 'NCCL_LAUNCH_MODE',
                 'UCX_MEMTYPE_CACHE', 'UCX_WARN_UNUSED_ENV_VARS', 'SLURM_JOB_ID', 'PYTHONUNBUFFERED'):
         if key in env:

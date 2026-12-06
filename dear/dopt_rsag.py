@@ -703,6 +703,15 @@ class _DistributedOptimizer(torch.optim.Optimizer):
         if rank() == 0:
             print('[AG schedule] submit_mode=%s event_sync=%d' % (
                 self._ag_submit_mode, int(self._event_sync_enabled)), flush=True)
+        self._forward_update_graphs = None
+        graph_mode = os.environ.get('DEAR_FORWARD_UPDATE_GRAPH', 'off')
+        if graph_mode not in ('off', 'module'):
+            raise ValueError('DEAR_FORWARD_UPDATE_GRAPH must be off or module')
+        if graph_mode == 'module':
+            from forward_update_graph import ForwardUpdateGraphs
+            self._forward_update_graphs = ForwardUpdateGraphs(self, size(), rank())
+        if rank() == 0:
+            print('[Forward graph] mode=%s' % graph_mode, flush=True)
         self._comm_stats_output_path = os.environ.get('DEAR_COMM_STATS_OUTPUT', '')
         self._comm_stats_every = max(1, int(os.environ.get('DEAR_COMM_STATS_EVERY', '1')))
         self._comm_stats_logged = set()
@@ -1809,6 +1818,10 @@ class _DistributedOptimizer(torch.optim.Optimizer):
 
     @helix_nvtx.annotate('module_update', ('module_name', 'group_idx'))
     def _update_one_module(self, module, module_name, group_idx):
+        if (getattr(self, '_forward_update_graphs', None) is not None
+                and self._active_compression_factor is not None):
+            self._forward_update_graphs.run(module_name, group_idx)
+            return
         # -------------------------------------------------------下面的代码加上之后 compress不报NaN-------------------------------------------------------
         # torch.cuda.synchronize()
         # -------------------------------------------------------上面的代码加上之后 compress不报NaN-------------------------------------------------------

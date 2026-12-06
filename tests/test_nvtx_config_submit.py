@@ -51,6 +51,22 @@ class ConfigSubmitTests(unittest.TestCase):
     def setUp(self):
         self.c = launcher.load_config(HERE/'experiment.conf')
 
+    def test_forward_graph_constraints_and_worker_environment(self):
+        self.assertEqual(self.c['runtime']['forward_update_graph'], 'off')
+        self.c['compression'].update(rank_schedule='fixed', refresh_k=0)
+        self.c['runtime']['forward_update_graph']='module'
+        launcher.validate(self.c)
+        with patch.dict(os.environ, SLURM_JOB_ID='GRAPH_TEST'):
+            env=launcher.job_environment(self.c,HERE/'experiment.conf','/result')
+        self.assertEqual(env['DEAR_FORWARD_UPDATE_GRAPH'],'module')
+        env['HELIX_HOSTFILE']='/hosts'
+        cmd=launcher.mpi_command(self.c,env)
+        self.assertEqual(cmd[cmd.index('DEAR_FORWARD_UPDATE_GRAPH')-1],'-x')
+        for section,key,value in [('compression','rank_schedule','gentle'),('compression','refresh_k',2),
+                                  ('runtime','ag_submit_mode','hook'),('runtime','forward_update_graph','typo')]:
+            c=copy.deepcopy(self.c);c[section][key]=value
+            with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(c)
+
     def test_server_defaults_and_source_window_are_preserved(self):
         t, p = self.c['training'], self.c['compression']
         self.assertEqual((self.c['job']['nodes'], t['batch_size'], t['sentence_len']), (4, 64, 64))

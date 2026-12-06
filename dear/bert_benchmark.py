@@ -372,7 +372,8 @@ train_loader = DataLoader(
     batch_size=batch_size,
     sampler=sampler,
     num_workers=2,        # 后台预加载线程数
-    pin_memory=args.cuda, # GPU训练时加速数据传输
+    persistent_workers=True,  # 数据迭代器耗尽后保留 worker，复用到下一趟
+    pin_memory=False,     # CUDA Graph 排错对照：关闭后台锁页线程，保持 global 捕获模式
     drop_last=True        # 丢弃最后不足一个batch的数据
 )
 
