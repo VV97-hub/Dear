@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run inside each MPI worker. Do not put nsys around mpirun on the login node.
+# 在每个 rank 中执行 nsys profile，分别保存报告
 set -euo pipefail
 rank="${OMPI_COMM_WORLD_RANK:-${RANK:-0}}"
 nsys_bin="${NSYS_BIN:-nsys}"
@@ -15,8 +16,17 @@ if [[ "$sample" == process-tree ]]; then
         exit 1
     fi
 fi
+case "${HELIX_NSYS_CLOCK_SYNC:-none}" in
+    none) ;;
+    vclock)
+        script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+        exec bash "$script_dir/profile_vclock_rank.sh" "$@"
+        ;;
+    *) echo "[rank $rank] Unknown HELIX_NSYS_CLOCK_SYNC" >&2; exit 2 ;;
+esac
 exec "$nsys_bin" profile \
     --trace="${HELIX_NSYS_TRACE:-cuda,nvtx,osrt}" --sample="$sample" \
+    --cuda-graph-trace="${HELIX_NSYS_CUDA_GRAPH_TRACE:-graph}" \
     --capture-range=cudaProfilerApi --capture-range-end=stop \
     --output="$output_dir/helix_${SLURM_JOB_ID:-local}_rank${rank}" \
     "$@"

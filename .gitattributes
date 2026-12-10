@@ -1,3 +1,4 @@
 dear/measurement_nvtx/*.sh text eol=lf
 dear/measurement_nvtx/*.sbatch text eol=lf
 dear/measurement_nvtx/*.conf text eol=lf
+tests/run_training_graph_smoke.sh text eol=lf

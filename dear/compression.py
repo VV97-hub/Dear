@@ -544,6 +544,11 @@ class HalfRankKReducer(Reducer):
             col = factor[:, :1]
             col /= torch.linalg.vector_norm(col) + 1e-8
             return
+        if factor.is_cuda and torch.cuda.is_current_stream_capturing():
+            # A failed CUDA capture must not fall through to another algorithm
+            # on an already invalidated stream. Warmup uses this same QR path.
+            factor.copy_(torch.linalg.qr(factor, mode='reduced').Q)
+            return
         try:
             q = torch.linalg.qr(factor, mode='reduced').Q
             factor.copy_(q)

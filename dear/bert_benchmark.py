@@ -273,13 +273,37 @@ if len(current_doc) > 1:
 # model = BertForPreTraining(config) 
 # model = BertForPreTraining.from_pretrained('./bert-base-uncased-local') # 读取已经训练过的副本
 config = BertConfig.from_pretrained('./bert-base-uncased-local')  # 只读结构，不加载权重
+_training_graph_mode = os.environ.get('DEAR_TRAINING_GRAPH', 'off')
+if _training_graph_mode not in ('off', 'eager', 'full'):
+    raise ValueError('DEAR_TRAINING_GRAPH must be off, eager or full')
+_attention_backend = os.environ.get('DEAR_ATTENTION_BACKEND', 'auto')
+if _attention_backend not in ('auto', 'eager'):
+    raise ValueError('DEAR_ATTENTION_BACKEND must be auto or eager')
+_loss_log_after_step = os.environ.get('DEAR_LOSS_LOG_AFTER_STEP', '0') == '1'
+if _training_graph_mode != 'off' or _attention_backend == 'eager':
+    # HF's SDPA mask helper may call bool(torch.all(mask == 1)), which is a
+    # CPU/GPU synchronization. Both experimental eager/full modes use eager
+    # attention so their capture-safety and attention backend match.
+    config._attn_implementation = 'eager'
 model = BertForPreTraining(config)                                 # 权重随机初始化
+if hvd.rank() == 0:
+    print('[Execution controls] attention=%s loss_position=%s' %
+          (model.config._attn_implementation,
+           'after_step' if _loss_log_after_step or _training_graph_mode != 'off' else 'before_backward'), flush=True)
 vocab_size = model.config.vocab_size
 
 if args.cuda:
     model.cuda()
 
 model.train()   # 保证训练行为正确
+_embedding_backward = os.environ.get('DEAR_EMBEDDING_BACKWARD', 'auto')
+if _embedding_backward not in ('auto', 'native', 'chunked'):
+    raise ValueError('DEAR_EMBEDDING_BACKWARD must be auto, native or chunked')
+if _embedding_backward == 'chunked' or (_embedding_backward == 'auto' and _training_graph_mode != 'off'):
+    from graph_embedding import install as install_graph_embedding
+    _embedding_count = install_graph_embedding(model)
+    if hvd.rank() == 0:
+        print('[Embedding backward] mode=chunked_native chunk=2048 modules=%d' % _embedding_count, flush=True)
 
 # dataloader类
 class BertPretrainingDataset(Dataset):
@@ -601,6 +625,25 @@ def _adjust_lr(step):
     return
 
 
+def _training_graph_loss(batch):
+    with helix_nvtx.range('forward'):
+        result = model(input_ids=batch['input_ids'], token_type_ids=batch['token_type_ids'],
+                       attention_mask=batch['attention_mask'])
+    with helix_nvtx.range('loss'):
+        return criterion(result.prediction_logits, result.seq_relationship_logits,
+                         batch['masked_lm_labels'], batch['next_sentence_label'])
+
+
+training_graph = None
+if _training_graph_mode != 'off':
+    from training_graph import TrainingGraphs
+    training_graph = TrainingGraphs(optimizer, model, _training_graph_loss,
+        hvd.reduce_scatter_comm, hvd.all_gather_comm, hvd.size(), hvd.rank(),
+        mode=_training_graph_mode,
+        warmup_steps=int(os.environ.get('DEAR_TRAINING_GRAPH_WARMUP', '4')))
+    if hvd.rank() == 0:
+        print('[Training graph] mode=%s attention=eager' % _training_graph_mode, flush=True)
+
 run_start_time = time.perf_counter()
 
 
@@ -658,6 +701,15 @@ def benchmark_step():
     if args.compressor != 'none':
         _adjust_lr(step)
 
+    if training_graph is not None and training_graph.ready():
+        if step != optimizer._num_steps:
+            raise RuntimeError('Benchmark and optimizer training steps diverged')
+        loss = training_graph.run(batch)
+        if args.loss_log_every > 0 and step % args.loss_log_every == 0:
+            _record_convergence(step, float(loss.detach().item()))
+        step += 1
+        return
+
     if overlap_enabled and hasattr(optimizer, 'profile_step_begin'):
         optimizer.profile_step_begin()
     optimizer.zero_grad()
@@ -678,7 +730,7 @@ def benchmark_step():
     if overlap_enabled and hasattr(optimizer, 'profile_forward_done'):
         optimizer.profile_forward_done()
 
-    if args.loss_log_every > 0 and step % args.loss_log_every == 0:
+    if not _loss_log_after_step and args.loss_log_every > 0 and step % args.loss_log_every == 0:
         loss_value = float(loss.detach().item())
         _record_convergence(step, loss_value)
 
@@ -695,6 +747,9 @@ def benchmark_step():
     
     with helix_nvtx.range('step_submit', step=step):
         optimizer.step()
+
+    if _loss_log_after_step and args.loss_log_every > 0 and step % args.loss_log_every == 0:
+        _record_convergence(step, float(loss.detach().item()))
 
     """ # 这里可以打印一轮训练中：forward、backward、optimizer_step、total等时间
     timings = {

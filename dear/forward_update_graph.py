@@ -127,8 +127,9 @@ class ForwardUpdateGraphs:
             raise ValueError('forward_update_graph=module requires HalfRankK')
         if compression.rank_schedule is not None or compression.update_norm_stable_rank:
             raise ValueError('forward_update_graph=module requires fixed compression rank')
-        if optimizer._refresh_k or optimizer._ag_submit_mode != 'all' or not optimizer._event_sync_enabled:
-            raise ValueError('forward_update_graph=module requires refresh_k=0, ag_submit_mode=all, event_sync=1')
+        if (optimizer._refresh_k or optimizer._ag_submit_mode not in ('all', 'hook')
+                or not optimizer._event_sync_enabled):
+            raise ValueError('forward_update_graph=module requires refresh_k=0, ag_submit_mode=all/hook, event_sync=1')
         if not torch.cuda.is_available():
             raise ValueError('forward_update_graph=module requires CUDA')
 
@@ -182,7 +183,8 @@ class ForwardUpdateGraphs:
             raise ValueError('This FP32 graph prototype does not support autocast')
         entries = self._entries(module_name, group_idx)
         key = (module_name, self.optimizer._active_compression_factor)
-        signature = (torch.backends.cuda.matmul.allow_tf32, self.signature(entries))
+        signature = (self.optimizer._ag_submit_mode, torch.backends.cuda.matmul.allow_tf32,
+                     self.signature(entries))
         if key not in self.plans:
             with helix_nvtx.range('forward_graph_capture', module_name=module_name, group_idx=group_idx):
                 plan = ModuleUpdatePlan(entries, self.world_size)

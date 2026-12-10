@@ -1,6 +1,7 @@
 """Read the user's INI configuration -> Slurm -> MPI. Python 3.8+."""
 import argparse
 import configparser
+import copy
 from datetime import datetime
 import os
 from pathlib import Path
@@ -26,13 +27,18 @@ SCHEMA = {
                        stable_rank_levels=str, update_norm_stable_tol=float,
                        update_norm_critical_tol=float, update_norm_patience=int,
                        update_norm_smoothing=float, update_norm_debug_every=int),
-    'runtime': dict(event_sync=bool, ag_submit_mode=str, forward_update_graph=str, fp16=bool, rdma=bool, mgwfbp=bool,
+    'runtime': dict(event_sync=bool, ag_submit_mode=str, forward_update_graph=str, backward_encode_graph=str,
+                    training_graph=str, training_graph_warmup=int, graph_comparison=str,
+                    fp16=bool, rdma=bool, mgwfbp=bool,
                     asc=bool, nccl_debug=str),
     'capture': dict(nsys_enabled=bool, nvtx_enabled=bool, autograd=bool,
-                    start_step=int, steps=int, tail_steps=int, trace=str, sample=str),
+                    start_step=int, steps=int, tail_steps=int, trace=str, sample=str, clock_sync=str,
+                    cuda_graph_trace=str),
 }
 OPTIONAL_FIELDS = {'job': {'cpus_per_task', 'nodelist', 'exclude'}}
-OPTIONAL_DEFAULTS = {'runtime': {'ag_submit_mode': '', 'forward_update_graph': 'off'}}
+OPTIONAL_DEFAULTS = {'capture': {'clock_sync': 'none', 'cuda_graph_trace': 'graph'}, 'runtime': {
+    'ag_submit_mode': '', 'forward_update_graph': 'off', 'backward_encode_graph': 'off', 'training_graph': 'off',
+    'training_graph_warmup': 4, 'graph_comparison': 'off'}}
 
 
 def absolute(value, base):
@@ -60,7 +66,7 @@ def load_config(path):
         for key, kind in fields.items():
             if key in OPTIONAL_DEFAULTS.get(section, {}):
                 default = OPTIONAL_DEFAULTS[section][key]
-                result[section][key] = kind(parser.get(section, key, fallback=default).strip() or default)
+                result[section][key] = kind(parser.get(section, key, fallback=str(default)).strip() or default)
                 continue
             if key in OPTIONAL_FIELDS.get(section, set()):
                 raw = parser.get(section, key, fallback='').strip()
@@ -81,13 +87,52 @@ def load_config(path):
 
 def validate(c):
     effective_ag_mode(c)
+    comparison = c['runtime'].get('graph_comparison', 'off')
+    if comparison not in ('off', 'module_full'):
+        raise ValueError('runtime.graph_comparison must be off or module_full')
+    if comparison == 'module_full':
+        # Both phases inherit capture settings and retain normal capture checks.
+        for _, variant in comparison_variants(c):
+            validate(variant)
+        # Graph switches on the parent are overridden by the two variants.
+        # All other fields have just been validated identically in each phase.
+        return
+    training_mode = c['runtime'].get('training_graph', 'off')
+    backward_mode = c['runtime'].get('backward_encode_graph', 'off')
+    if backward_mode not in ('off', 'module'):
+        raise ValueError('runtime.backward_encode_graph must be off or module')
+    if backward_mode == 'module':
+        p, r = c['compression'], c['runtime']
+        if (training_mode != 'off' or comparison != 'off' or not r['event_sync'] or r['fp16']
+                or p['compressor'] != 'halfrankk' or p['rank_schedule'] != 'fixed'
+                or p['refresh_k'] or c['training']['nstreams'] != 1):
+            raise ValueError('backward_encode_graph=module requires training_graph=off, graph_comparison=off, fixed HalfRankK, refresh_k=0, event_sync=1, FP32, nstreams=1')
+    if training_mode not in ('off', 'eager', 'full'):
+        raise ValueError('runtime.training_graph must be off, eager or full')
+    if training_mode != 'off':
+        p, r = c['compression'], c['runtime']
+        if (r.get('forward_update_graph', 'off') != 'off'
+                or not r['event_sync'] or r['fp16'] or p['compressor'] != 'halfrankk'
+                or p['rank_schedule'] != 'fixed' or p['refresh_k'] != 0):
+            raise ValueError('training_graph requires module graphs off, event_sync=1, FP32 and fixed HalfRankK without refresh; AG may be all or hook')
+        warm = r.get('training_graph_warmup', 4)
+        if warm < 4 or warm % 2:
+            raise ValueError('training_graph_warmup must be even and >= 4')
+        if training_mode == 'full':
+            # s=warmup+3 is the first side-stream warmup; two subsequent
+            # real steps capture P and Q. Sampling must start after both.
+            stable_start = p['warmup'] + 3 + warm + 2
+            if total_steps(c) <= stable_start:
+                raise ValueError('Not enough training batches to capture and replay both P/Q graphs')
+            if c['capture']['nsys_enabled'] and c['capture']['start_step'] < stable_start:
+                raise ValueError('Training graph capture must finish before the Nsight window')
     graph_mode = c['runtime'].get('forward_update_graph', 'off')
     if graph_mode not in ('off', 'module'):
         raise ValueError('runtime.forward_update_graph must be off or module')
     if graph_mode == 'module':
-        if (effective_ag_mode(c) != 'all' or c['compression']['compressor'] != 'halfrankk'
+        if (not c['runtime']['event_sync'] or c['compression']['compressor'] != 'halfrankk'
                 or c['compression']['rank_schedule'] != 'fixed' or c['compression']['refresh_k'] != 0):
-            raise ValueError('forward_update_graph=module requires all AG, halfrankk, fixed rank, refresh_k=0')
+            raise ValueError('forward_update_graph=module requires event_sync=1, halfrankk, fixed rank, refresh_k=0; AG may be all or hook')
     j, t, p, cap = (c[k] for k in ('job', 'training', 'compression', 'capture'))
     if j['nodes'] < 2 or j['gpus_per_node'] != 1:
         raise ValueError('当前入口支持至少两个节点、每节点一个 rank 和一张 GPU。')
@@ -129,6 +174,12 @@ def validate(c):
         raise ValueError('采集 start/steps 不能为负；tail_steps 至少为 1。')
     if cap['sample'] not in ('none', 'process-tree'):
         raise ValueError('sample 支持 none（关闭 CPU 采样）或 process-tree（本实验的 CPU 热点）。')
+    if cap.get('cuda_graph_trace', 'graph') not in ('graph', 'node', 'node:nvtx-precapture'):
+        raise ValueError('capture.cuda_graph_trace 支持 graph、node 或 node:nvtx-precapture。')
+    if cap.get('clock_sync', 'none') not in ('none', 'vclock'):
+        raise ValueError('capture.clock_sync 支持 none 或 vclock。')
+    if cap.get('clock_sync', 'none') == 'vclock' and not cap['nsys_enabled']:
+        raise ValueError('vClock 需要 nsys_enabled=1；关闭采集时请将 clock_sync 改为 none。')
     if cap['nsys_enabled']:
         if not cap['nvtx_enabled'] or cap['steps'] < 1:
             raise ValueError('Nsight 采集需要 nvtx_enabled=1，steps>0。')
@@ -191,8 +242,17 @@ def preflight(c, submitting=False):
     required = [root/'dear/bert_benchmark.py', root/'dear/helix_capture.py',
                 root/'dear/bert-base-uncased-local', root/'dear/wikitext-local',
                 Path(c['paths']['env_script'])]
+    if c['capture'].get('clock_sync', 'none') == 'vclock':
+        required.append(HERE/'profile_vclock_rank.sh')
     if c['runtime'].get('forward_update_graph', 'off') == 'module':
         required.append(root/'dear/forward_update_graph.py')
+    if (c['runtime'].get('backward_encode_graph', 'off') == 'module'
+            or c['runtime'].get('graph_comparison', 'off') == 'module_full'):
+        required.extend([root/'dear/backward_encode_graph.py', root/'dear/forward_update_graph.py'])
+    if (c['runtime'].get('training_graph', 'off') != 'off'
+            or c['runtime'].get('graph_comparison', 'off') == 'module_full'):
+        required.extend([root/'dear/training_graph.py', root/'dear/forward_update_graph.py',
+                         root/'dear/graph_embedding.py'])
     for p in required:
         if not p.exists():
             raise ValueError('缺少文件或数据目录：' + str(p))
@@ -231,6 +291,9 @@ def preview(c, run_dir, config_path):
                 shown = int(value) if isinstance(value, bool) else value
             print('%s = %s' % (key, shown))
     cap, t = c['capture'], c['training']
+    if c['runtime'].get('graph_comparison', 'off') == 'module_full':
+        print('\nGraph comparison: module -> full, sequential fresh MPI processes on the SAME Slurm allocation.')
+        print('Both phases force eager attention, loss logging after step, and NCCL_GRAPH_MIXING_SUPPORT=0.')
     print('\nAG submit mode（最终生效）: ' + effective_ag_mode(c))
     print('\n总训练调用：%d；rank 数：%d；全局 batch：%d' %
           (total_steps(c), c['job']['nodes'], c['job']['nodes'] * t['batch_size']))
@@ -242,6 +305,9 @@ def preview(c, run_dir, config_path):
                (start-offset)//t['num_batches_per_iter'], (end-offset)//t['num_batches_per_iter']))
         if cap['sample'] == 'process-tree':
             print('CPU 热点采样：开启；每个 rank 启动前会检查所在计算节点的 perf 权限。')
+        if cap.get('clock_sync', 'none') == 'vclock':
+            print('vClock：开启；每节点先启动独立 provider，采集时记录时钟关系，不修改系统时间。')
+            print('采集后请在多报告视图确认 Report alignment source 为 VCLOCK。')
     else:
         print('Nsight 关闭：直接启动 Python，不解压 CLI，不生成 nsys 报告。')
     print('结果目录：' + str(run_dir))
@@ -282,6 +348,17 @@ def job_environment(c, path, run_dir):
     env = os.environ.copy()
     env['DEAR_AG_SUBMIT_MODE'] = effective_ag_mode(c)
     env['DEAR_FORWARD_UPDATE_GRAPH'] = c['runtime'].get('forward_update_graph', 'off')
+    env['DEAR_BACKWARD_ENCODE_GRAPH'] = c['runtime'].get('backward_encode_graph', 'off')
+    env['DEAR_TRAINING_GRAPH'] = c['runtime'].get('training_graph', 'off')
+    env['DEAR_TRAINING_GRAPH_WARMUP'] = str(c['runtime'].get('training_graph_warmup', 4))
+    if c['runtime'].get('graph_comparison', 'off') == 'module_full':
+        env.update(DEAR_ATTENTION_BACKEND='eager', DEAR_LOSS_LOG_AFTER_STEP='1',
+                   DEAR_EMBEDDING_BACKWARD='chunked',
+                   NCCL_GRAPH_MIXING_SUPPORT='0')
+    if env['DEAR_TRAINING_GRAPH'] == 'full':
+        # Two NCCL communicators are captured from one CPU thread. Disable
+        # NCCL's graph/non-graph mixing mechanism for this experiment.
+        env['NCCL_GRAPH_MIXING_SUPPORT'] = '0'
     root = Path(c['paths']['project_root'])
     run_dir = Path(run_dir)
     cap = c['capture']
@@ -291,12 +368,21 @@ def job_environment(c, path, run_dir):
                HELIX_LAUNCHER=str(HERE/'submit_experiment.py'), HELIX_BOOTSTRAP=str(HERE/'bootstrap_nsys.sh'),
                HELIX_NSYS_ENABLED=str(int(cap['nsys_enabled'])), HELIX_NVTX=str(int(cap['nvtx_enabled'])),
                HELIX_NSYS_TRACE=cap['trace'], HELIX_NSYS_SAMPLE=cap['sample'],
+               HELIX_NSYS_CUDA_GRAPH_TRACE=cap.get('cuda_graph_trace', 'graph'),
+               HELIX_NSYS_CLOCK_SYNC=cap.get('clock_sync', 'none'),
                DEAR_EVENT_SYNC=str(int(c['runtime']['event_sync'])), DEAR_OVERLAP_NEEDS_SYNC='0',
                NCCL_DEBUG=c['runtime']['nccl_debug'], UCX_WARN_UNUSED_ENV_VARS='n',
                NSYS_PACKAGE=c['paths']['nsys_package'], PYTHONUNBUFFERED='1')
     if cap['nsys_enabled']:
         env['NSYS_LOCAL_ROOT'] = '/tmp/helix_nsys_' + env['SLURM_JOB_ID']
         env['NSYS_BIN'] = env['NSYS_LOCAL_ROOT'] + '/target-linux-x64/nsys'
+        if cap.get('clock_sync', 'none') == 'vclock':
+            domain = uuid.uuid4()
+            job = env['SLURM_JOB_ID']
+            port_seed = int(job) if job.isdigit() else domain.int
+            env.update(VCLOCK_DOMAIN_ID=str(domain), VCLOCK_PORT=str(40000 + port_seed % 20000),
+                       VCLOCK_SOCKET_DIRECTORY='/tmp/helix_vclock_' + job + '_' + domain.hex[:8],
+                       HELIX_VCLOCK_WORKERS=str(c['job']['nodes']))
     return env
 
 
@@ -308,6 +394,9 @@ set -u
 mkdir -p "$HELIX_REPORT_DIR"
 export HELIX_HOSTFILE="$HELIX_REPORT_DIR/hostfile_${SLURM_JOB_ID}"
 scontrol show hostnames "$SLURM_JOB_NODELIST" | awk '{print $0 " slots=1"}' > "$HELIX_HOSTFILE"
+if [[ "$HELIX_NSYS_CLOCK_SYNC" == vclock ]]; then
+    export VCLOCK_PEERS="$(awk '{print $1}' "$HELIX_HOSTFILE" | paste -sd, -)"
+fi
 printf 'Helix config: %s\n' "$HELIX_CONFIG_FILE"
 if [[ "$HELIX_NSYS_ENABLED" == 1 ]]; then
     srun --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
@@ -338,8 +427,14 @@ def mpi_command(c, env):
     if env.get('HELIX_MPI_TCP_IF_INCLUDE'):
         command.extend(['--mca', 'btl_tcp_if_include', env['HELIX_MPI_TCP_IF_INCLUDE']])
     for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'HELIX_NVTX', 'HELIX_REPORT_DIR', 'NSYS_BIN',
-                'HELIX_NSYS_TRACE', 'HELIX_NSYS_SAMPLE',
-                'DEAR_EVENT_SYNC', 'DEAR_AG_SUBMIT_MODE', 'DEAR_FORWARD_UPDATE_GRAPH', 'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
+                'HELIX_NSYS_TRACE', 'HELIX_NSYS_SAMPLE', 'HELIX_NSYS_CUDA_GRAPH_TRACE',
+                'HELIX_NSYS_CLOCK_SYNC', 'HELIX_VCLOCK_WORKERS', 'VCLOCK_PEERS',
+                'VCLOCK_DOMAIN_ID', 'VCLOCK_PORT', 'VCLOCK_SOCKET_DIRECTORY',
+                'DEAR_EVENT_SYNC', 'DEAR_AG_SUBMIT_MODE', 'DEAR_FORWARD_UPDATE_GRAPH', 'DEAR_BACKWARD_ENCODE_GRAPH',
+                'DEAR_TRAINING_GRAPH', 'DEAR_TRAINING_GRAPH_WARMUP', 'NCCL_GRAPH_MIXING_SUPPORT',
+                'DEAR_ATTENTION_BACKEND', 'DEAR_LOSS_LOG_AFTER_STEP',
+                'DEAR_EMBEDDING_BACKWARD',
+                'DEAR_OVERLAP_NEEDS_SYNC', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA',
                 'NCCL_IB_GID_INDEX', 'NCCL_IB_DISABLE', 'NCCL_DEBUG', 'NCCL_LAUNCH_MODE',
                 'UCX_MEMTYPE_CACHE', 'UCX_WARN_UNUSED_ENV_VARS', 'SLURM_JOB_ID', 'PYTHONUNBUFFERED'):
         if key in env:
@@ -353,10 +448,65 @@ def mpi_command(c, env):
     return command
 
 
+def comparison_variants(c):
+    result = []
+    for name, module_mode, backward_mode, training_mode in [
+            ('module', 'module', 'module', 'off'), ('full', 'off', 'off', 'full')]:
+        variant = copy.deepcopy(c)
+        variant['runtime'].update(graph_comparison='off', forward_update_graph=module_mode,
+                                  backward_encode_graph=backward_mode, training_graph=training_mode)
+        result.append((name, variant))
+    return result
+
+
+def run_comparison(c, path, run_dir):
+    """Same nodes/resources, fresh MPI processes, identical non-graph settings.
+
+Uses the existing configuration, environment and MPI builder. No generated
+configuration files or configuration snapshots are created.
+"""
+    result = []
+    for name, variant in comparison_variants(c):
+        phase_dir = Path(run_dir)/name
+        (phase_dir/'reports').mkdir(parents=True, exist_ok=True)
+        env = job_environment(variant, path, phase_dir)
+        env.update(DEAR_ATTENTION_BACKEND='eager', DEAR_LOSS_LOG_AFTER_STEP='1',
+                   DEAR_EMBEDDING_BACKWARD='chunked',
+                   NCCL_GRAPH_MIXING_SUPPORT='0')
+        command = mpi_command(variant, env)
+        log_path = phase_dir/'training.out'
+        graph_modes = {key: variant['runtime'][key] for key in
+                       ('forward_update_graph', 'backward_encode_graph', 'training_graph')}
+        print('\nCOMPARISON phase=%s nodes=%s attention=eager loss_position=after_step loss_every=%s graph_modes=%s' %
+              (name, os.environ.get('SLURM_JOB_NODELIST', ''), c['training']['loss_log_every'], graph_modes), flush=True)
+        print('MPI command: ' + shlex.join(command), flush=True)
+        print('Phase log: ' + str(log_path), flush=True)
+        started = datetime.now().isoformat()
+        with log_path.open('w', encoding='utf-8') as output:
+            output.write('COMMAND ' + shlex.join(command) + '\n')
+            output.write('CONTROLS attention=eager embedding_backward=chunked_native loss_position=after_step NCCL_GRAPH_MIXING_SUPPORT=0\n')
+            output.write('GRAPH_MODES ' + str(graph_modes) + '\n')
+            output.flush()
+            completed = subprocess.run(command, env=env, cwd=Path(c['paths']['project_root'])/'dear',
+                                       stdout=output, stderr=subprocess.STDOUT)
+        result.append(dict(phase=name, started=started, ended=datetime.now().isoformat(),
+                           exit_code=completed.returncode, log=str(log_path), graph_modes=graph_modes))
+        print('COMPARISON phase=%s exit_code=%d' % (name, completed.returncode), flush=True)
+        if completed.returncode:
+            raise SystemExit(completed.returncode)
+    import json
+    (Path(run_dir)/'comparison_result.json').write_text(json.dumps(dict(
+        job_id=os.environ.get('SLURM_JOB_ID'), nodes=os.environ.get('SLURM_JOB_NODELIST'),
+        phases=result), indent=2), encoding='utf-8')
+
+
 def launch(path):
     c = load_config(path)
     if int(os.environ.get('SLURM_NNODES', '0')) != c['job']['nodes']:
         raise ValueError('当前 conf 的节点数与实际 Slurm 分配不一致；停止启动。')
+    if c['runtime'].get('graph_comparison', 'off') == 'module_full':
+        run_comparison(c, path, os.environ['HELIX_RUN_DIR'])
+        return
     command = mpi_command(c, os.environ)
     print('MPI command: ' + shlex.join(command), flush=True)
     os.execvpe(command[0], command, os.environ.copy())

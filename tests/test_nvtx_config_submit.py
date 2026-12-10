@@ -19,6 +19,45 @@ spec.loader.exec_module(launcher)
 
 
 class ConfigSubmitTests(unittest.TestCase):
+    def test_backward_module_graph_validation_and_mpi_forwarding(self):
+        self.c['runtime'].update(backward_encode_graph='module', forward_update_graph='module',
+                                training_graph='off', graph_comparison='off')
+        self.c['compression'].update(rank_schedule='fixed',refresh_k=0)
+        launcher.validate(self.c)
+        with patch.dict(os.environ,SLURM_JOB_ID='BWD_GRAPH_TEST',DEAR_BACKWARD_ENCODE_GRAPH='off'):
+            env=launcher.job_environment(self.c,HERE/'experiment.conf','/result')
+        self.assertEqual(env['DEAR_BACKWARD_ENCODE_GRAPH'],'module')
+        env['HELIX_HOSTFILE']='/hosts'
+        self.assertIn('DEAR_BACKWARD_ENCODE_GRAPH',launcher.mpi_command(self.c,env))
+        for section,key,value in [('runtime','training_graph','full'),
+                                  ('runtime','backward_encode_graph','typo'),('runtime','fp16',True),
+                                  ('compression','refresh_k',5),('compression','rank_schedule','dynamic'),
+                                  ('training','nstreams',2)]:
+            c=copy.deepcopy(self.c);c[section][key]=value
+            with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(c)
+
+    def test_cuda_graph_trace_modes_forwarded_and_invalid_values_rejected(self):
+        for mode in ('graph', 'node', 'node:nvtx-precapture'):
+            with self.subTest(mode=mode):
+                self.c['capture']['cuda_graph_trace'] = mode
+                launcher.validate(self.c)
+                with patch.dict(os.environ, SLURM_JOB_ID='GRAPH_TRACE_TEST',
+                                HELIX_NSYS_CUDA_GRAPH_TRACE='stale'):
+                    env = launcher.job_environment(self.c, HERE/'experiment.conf', '/result')
+                self.assertEqual(env['HELIX_NSYS_CUDA_GRAPH_TRACE'], mode)
+                env['HELIX_HOSTFILE'] = '/hosts'
+                self.assertIn('HELIX_NSYS_CUDA_GRAPH_TRACE', launcher.mpi_command(self.c, env))
+        self.c['capture']['cuda_graph_trace'] = 'graph:nvtx-precapture'
+        with self.assertRaisesRegex(ValueError, 'cuda_graph_trace'):
+            launcher.validate(self.c)
+
+    def test_old_configs_default_to_graph_trace(self):
+        text = (HERE/'experiment.conf').read_text(encoding='utf-8')
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp)/'old.conf'
+            conf.write_text(text.replace('cuda_graph_trace = graph\n', ''), encoding='utf-8')
+            self.assertEqual(launcher.load_config(conf)['capture']['cuda_graph_trace'], 'graph')
+
     def test_ag_submission_mode_is_explicitly_forwarded_to_workers(self):
         for mode in ('all', 'hook'):
             self.c['runtime']['ag_submit_mode'] = mode
@@ -51,6 +90,163 @@ class ConfigSubmitTests(unittest.TestCase):
     def setUp(self):
         self.c = launcher.load_config(HERE/'experiment.conf')
 
+    def test_graph_comparison_changes_only_graph_modes_and_preserves_base_config(self):
+        self.c['runtime'].update(graph_comparison='module_full', forward_update_graph='module')
+        self.c['compression'].update(rank_schedule='fixed', refresh_k=0, warmup=100)
+        self.c['capture'].update(nsys_enabled=False,nvtx_enabled=False,autograd=False,clock_sync='none')
+        self.c['training']['loss_log_every']=10
+        original=copy.deepcopy(self.c)
+        launcher.validate(self.c)
+        variants=launcher.comparison_variants(self.c)
+        self.assertEqual(self.c,original)
+        self.assertEqual([name for name,_ in variants],['module','full'])
+        for _,variant in variants:
+            self.assertEqual(variant['training'],original['training'])
+            self.assertEqual(variant['compression'],original['compression'])
+            self.assertEqual(variant['capture'],original['capture'])
+            self.assertEqual(variant['job'],original['job'])
+        self.assertEqual(variants[0][1]['runtime']['forward_update_graph'],'module')
+        self.assertEqual(variants[0][1]['runtime']['backward_encode_graph'],'module')
+        self.assertEqual(variants[0][1]['runtime']['training_graph'],'off')
+        self.assertEqual(variants[1][1]['runtime']['forward_update_graph'],'off')
+        self.assertEqual(variants[1][1]['runtime']['backward_encode_graph'],'off')
+        self.assertEqual(variants[1][1]['runtime']['training_graph'],'full')
+        # Even conflicting parent switches cannot leak into either phase.
+        parent=copy.deepcopy(self.c)
+        parent['runtime'].update(training_graph='full',backward_encode_graph='module')
+        launcher.validate(parent)
+        with patch.dict(os.environ,SLURM_JOB_ID='COMPARE'):
+            env=launcher.job_environment(self.c,HERE/'experiment.conf','/result')
+        self.assertEqual(env['DEAR_ATTENTION_BACKEND'],'eager')
+        self.assertEqual(env['DEAR_EMBEDDING_BACKWARD'],'chunked')
+        self.assertEqual(env['DEAR_LOSS_LOG_AFTER_STEP'],'1')
+        self.assertEqual(env['NCCL_GRAPH_MIXING_SUPPORT'],'0')
+        env['HELIX_HOSTFILE']='/hosts'
+        command=launcher.mpi_command(self.c,env)
+        for key in ('DEAR_ATTENTION_BACKEND','DEAR_LOSS_LOG_AFTER_STEP'):
+            self.assertEqual(command[command.index(key)-1],'-x')
+        self.c['training']['loss_log_every']=0
+        launcher.validate(self.c)
+        self.c['runtime']['graph_comparison']='typo'
+        with self.assertRaises(ValueError):launcher.validate(self.c)
+
+    def test_graph_comparison_allows_monitoring_and_keeps_capture_checks(self):
+        self.c['runtime'].update(graph_comparison='module_full',forward_update_graph='module')
+        self.c['compression'].update(rank_schedule='fixed',refresh_k=0,warmup=100)
+        for nsys,autograd,clock in [(False,False,'none'),(True,False,'none'),
+                                    (True,True,'none'),(True,True,'vclock')]:
+            c=copy.deepcopy(self.c)
+            c['capture'].update(nsys_enabled=nsys,nvtx_enabled=True,autograd=autograd,
+                                clock_sync=clock,start_step=501,steps=8,tail_steps=1)
+            c['training']['loss_log_every']=0
+            original=copy.deepcopy(c)
+            with self.subTest(nsys=nsys,autograd=autograd,clock=clock):
+                launcher.validate(c)
+                for _,variant in launcher.comparison_variants(c):
+                    self.assertEqual(variant['capture'],c['capture'])
+                    self.assertEqual(variant['training']['loss_log_every'],0)
+                self.assertEqual(c,original)
+        for section,key,value in [('training','loss_log_every',10),('capture','start_step',105),
+                                  ('capture','nvtx_enabled',False),('capture','trace','nvtx'),
+                                  ('capture','steps',0)]:
+            bad=copy.deepcopy(c);bad[section][key]=value
+            with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(bad)
+
+    def test_monitored_comparison_launches_rank_wrappers_with_separate_phase_reports(self):
+        self.c['runtime'].update(graph_comparison='module_full',forward_update_graph='module')
+        self.c['compression'].update(rank_schedule='fixed',refresh_k=0,warmup=100)
+        self.c['training']['loss_log_every']=0
+        self.c['capture'].update(nsys_enabled=True,nvtx_enabled=True,autograd=True,
+                                clock_sync='vclock',start_step=501,steps=8,tail_steps=1)
+        launcher.validate(self.c)
+        calls=[]
+        def run(command,**kwargs):
+            calls.append((command,kwargs['env']))
+            return type('Completed',(),dict(returncode=0))()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ,SLURM_JOB_ID='COMPARE',SLURM_JOB_NODELIST='g[1-4]',
+                            HELIX_HOSTFILE='/same-hosts',VCLOCK_PEERS='g1,g2,g3,g4'):
+                with patch.object(launcher.subprocess,'run',side_effect=run),redirect_stdout(io.StringIO()):
+                    launcher.run_comparison(self.c,HERE/'experiment.conf',tmp)
+            self.assertEqual(len(calls),2)
+            for phase,(command,env) in zip(('module','full'),calls):
+                self.assertEqual(env['DEAR_FORWARD_UPDATE_GRAPH'],'module' if phase=='module' else 'off')
+                self.assertEqual(env['DEAR_BACKWARD_ENCODE_GRAPH'],'module' if phase=='module' else 'off')
+                self.assertEqual(env['DEAR_TRAINING_GRAPH'],'off' if phase=='module' else 'full')
+                self.assertIn(str(HERE/'profile_rank.sh'),command)
+                self.assertEqual(env['HELIX_REPORT_DIR'],str(Path(tmp)/phase/'reports'))
+                self.assertEqual(env['HELIX_NSYS_ENABLED'],'1')
+                self.assertEqual(env['HELIX_NVTX'],'1')
+                self.assertEqual(env['HELIX_NSYS_CLOCK_SYNC'],'vclock')
+                self.assertEqual(command[command.index('--nvtx-autograd')+1],'1')
+                self.assertEqual(command[command.index('--nvtx-capture-steps')+1],'8')
+                self.assertEqual(command[command.index('--loss-log-every')+1],'0')
+                self.assertEqual(env['VCLOCK_PEERS'],'g1,g2,g3,g4')
+            self.assertNotEqual(calls[0][1]['VCLOCK_DOMAIN_ID'],calls[1][1]['VCLOCK_DOMAIN_ID'])
+            self.assertNotEqual(calls[0][1]['VCLOCK_SOCKET_DIRECTORY'],calls[1][1]['VCLOCK_SOCKET_DIRECTORY'])
+            self.assertEqual(list(Path(tmp).rglob('*.conf')),[])
+
+    def test_comparison_runs_two_fresh_processes_with_one_hostfile_and_no_config_copies(self):
+        self.c['capture'].update(nsys_enabled=False,nvtx_enabled=False,autograd=False,clock_sync='none')
+        self.c['compression'].update(rank_schedule='fixed',warmup=100)
+        calls=[]
+        def run(command,**kwargs):
+            calls.append((command,kwargs['env']))
+            kwargs['stdout'].write('test output\n')
+            return type('Completed',(),dict(returncode=0))()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ,SLURM_JOB_ID='COMPARE',SLURM_JOB_NODELIST='g[1-4]',HELIX_HOSTFILE='/same-hosts'):
+                with patch.object(launcher.subprocess,'run',side_effect=run),redirect_stdout(io.StringIO()):
+                    launcher.run_comparison(self.c,HERE/'experiment.conf',tmp)
+            self.assertEqual(len(calls),2)
+            self.assertTrue((Path(tmp)/'module/training.out').exists())
+            self.assertTrue((Path(tmp)/'full/training.out').exists())
+            self.assertEqual(list(Path(tmp).rglob('*.conf')),[])
+        for command,env in calls:
+            self.assertEqual(command[command.index('--hostfile')+1],'/same-hosts')
+            self.assertEqual(env['DEAR_ATTENTION_BACKEND'],'eager')
+            self.assertEqual(env['DEAR_EMBEDDING_BACKWARD'],'chunked')
+            self.assertEqual(env['DEAR_LOSS_LOG_AFTER_STEP'],'1')
+            self.assertEqual(env['HELIX_NSYS_ENABLED'],'0')
+            self.assertEqual(env['HELIX_NVTX'],'0')
+        self.assertEqual(calls[0][1]['DEAR_FORWARD_UPDATE_GRAPH'],'module')
+        self.assertEqual(calls[0][1]['DEAR_BACKWARD_ENCODE_GRAPH'],'module')
+        self.assertEqual(calls[0][1]['DEAR_TRAINING_GRAPH'],'off')
+        self.assertEqual(calls[1][1]['DEAR_FORWARD_UPDATE_GRAPH'],'off')
+        self.assertEqual(calls[1][1]['DEAR_BACKWARD_ENCODE_GRAPH'],'off')
+        self.assertEqual(calls[1][1]['DEAR_TRAINING_GRAPH'],'full')
+
+    def test_full_training_graph_validation_and_mpi_forwarding(self):
+        self.assertEqual(self.c['runtime']['training_graph'], 'off')
+        self.c['runtime'].update(training_graph='full', forward_update_graph='off')
+        self.c['compression'].update(rank_schedule='fixed', refresh_k=0, warmup=100)
+        launcher.validate(self.c)
+        with patch.dict(os.environ, SLURM_JOB_ID='FULL_GRAPH_TEST'):
+            env=launcher.job_environment(self.c,HERE/'experiment.conf','/result')
+        self.assertEqual(env['DEAR_TRAINING_GRAPH'],'full')
+        self.assertEqual(env['NCCL_GRAPH_MIXING_SUPPORT'],'0')
+        env['HELIX_HOSTFILE']='/hosts'
+        cmd=launcher.mpi_command(self.c,env)
+        for key in ('DEAR_TRAINING_GRAPH','DEAR_TRAINING_GRAPH_WARMUP','NCCL_GRAPH_MIXING_SUPPORT'):
+            self.assertEqual(cmd[cmd.index(key)-1],'-x')
+        for section,key,value in [('runtime','forward_update_graph','module'),
+                                  ('runtime','training_graph','typo'),('runtime','training_graph_warmup',3),
+                                  ('runtime','fp16',True),('compression','rank_schedule','gentle'),
+                                  ('capture','start_step',105)]:
+            c=copy.deepcopy(self.c);c[section][key]=value
+            with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(c)
+        self.c['runtime']['training_graph']='eager'
+        launcher.validate(self.c)
+
+    def test_old_config_omits_new_training_graph_fields(self):
+        text=(HERE/'experiment.conf').read_text(encoding='utf-8')
+        text='\n'.join(l for l in text.splitlines() if not l.startswith(('training_graph =','training_graph_warmup =')))
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'old.conf';p.write_text(text,encoding='utf-8')
+            c=launcher.load_config(p)
+        self.assertEqual(c['runtime']['training_graph'],'off')
+        self.assertEqual(c['runtime']['training_graph_warmup'],4)
+
     def test_forward_graph_constraints_and_worker_environment(self):
         self.assertEqual(self.c['runtime']['forward_update_graph'], 'off')
         self.c['compression'].update(rank_schedule='fixed', refresh_k=0)
@@ -62,10 +258,26 @@ class ConfigSubmitTests(unittest.TestCase):
         env['HELIX_HOSTFILE']='/hosts'
         cmd=launcher.mpi_command(self.c,env)
         self.assertEqual(cmd[cmd.index('DEAR_FORWARD_UPDATE_GRAPH')-1],'-x')
+        for ag_mode in ('all', 'hook'):
+            self.c['runtime']['ag_submit_mode'] = ag_mode
+            launcher.validate(self.c)
+            with patch.dict(os.environ, SLURM_JOB_ID='GRAPH_TEST'):
+                self.assertEqual(launcher.job_environment(self.c,HERE/'experiment.conf','/result')['DEAR_AG_SUBMIT_MODE'],ag_mode)
         for section,key,value in [('compression','rank_schedule','gentle'),('compression','refresh_k',2),
-                                  ('runtime','ag_submit_mode','hook'),('runtime','forward_update_graph','typo')]:
+                                  ('runtime','event_sync',False),('runtime','forward_update_graph','typo')]:
             c=copy.deepcopy(self.c);c[section][key]=value
             with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(c)
+
+    def test_training_graph_supports_both_ag_modes_with_events(self):
+        self.c['compression'].update(rank_schedule='fixed', refresh_k=0, warmup=100)
+        for training_mode in ('eager', 'full'):
+            for ag_mode in ('all', 'hook'):
+                self.c['runtime'].update(training_graph=training_mode,forward_update_graph='off',
+                                         ag_submit_mode=ag_mode,event_sync=True)
+                with self.subTest(training_mode=training_mode,ag_mode=ag_mode):
+                    launcher.validate(self.c)
+                    self.c['runtime']['event_sync']=False
+                    with self.assertRaises(ValueError):launcher.validate(self.c)
 
     def test_server_defaults_and_source_window_are_preserved(self):
         t, p = self.c['training'], self.c['compression']
@@ -190,6 +402,7 @@ class ConfigSubmitTests(unittest.TestCase):
             fake.chmod(0o755)
             env = os.environ.copy()
             env.update(NSYS_BIN=str(fake), HELIX_REPORT_DIR=str(root), HELIX_NSYS_TRACE='nvtx,cuda',
+                       HELIX_NSYS_CUDA_GRAPH_TRACE='node:nvtx-precapture',
                        HELIX_NSYS_SAMPLE='none', TEST_NSYS_ARGS=str(root/'args'),
                        OMPI_COMM_WORLD_RANK='3', SLURM_JOB_ID='CPU_TEST')
             completed = subprocess.run(['bash', str(HERE/'profile_rank.sh'), '/python path/bin/python',
@@ -197,6 +410,7 @@ class ConfigSubmitTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             args = (root/'args').read_text().splitlines()
             self.assertIn('--trace=nvtx,cuda', args)
+            self.assertIn('--cuda-graph-trace=node:nvtx-precapture', args)
             self.assertIn('--capture-range=cudaProfilerApi', args)
             self.assertIn('--output='+str(root/'helix_CPU_TEST_rank3'), args)
             self.assertEqual(args[-4:], ['/python path/bin/python', 'bert_benchmark.py', '--compress-rank', '16'])

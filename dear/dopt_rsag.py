@@ -703,6 +703,17 @@ class _DistributedOptimizer(torch.optim.Optimizer):
         if rank() == 0:
             print('[AG schedule] submit_mode=%s event_sync=%d' % (
                 self._ag_submit_mode, int(self._event_sync_enabled)), flush=True)
+        self._backward_encode_graphs = None
+        backward_mode = os.environ.get('DEAR_BACKWARD_ENCODE_GRAPH', 'off')
+        if backward_mode not in ('off', 'module'):
+            raise ValueError('DEAR_BACKWARD_ENCODE_GRAPH must be off or module')
+        if backward_mode == 'module':
+            if os.environ.get('DEAR_TRAINING_GRAPH', 'off') != 'off':
+                raise ValueError('Backward module graphs cannot be combined with training_graph')
+            from backward_encode_graph import BackwardEncodeGraphs
+            self._backward_encode_graphs = BackwardEncodeGraphs(self, rank())
+        if rank() == 0:
+            print('[Backward graph] mode=%s' % backward_mode, flush=True)
         self._forward_update_graphs = None
         graph_mode = os.environ.get('DEAR_FORWARD_UPDATE_GRAPH', 'off')
         if graph_mode not in ('off', 'module'):
@@ -1617,10 +1628,34 @@ class _DistributedOptimizer(torch.optim.Optimizer):
             #if rank() == 0:
             #    print("register hook for %s" % self._param_names.get(p))
     
+    def _mark_encoded_and_submit_rs(self, name):
+        """Called after this parameter's encoding/pack was queued on compute."""
+        group_idx, sub_idx, _, _ = self._param_group_idx[name]
+        if self._param_group_flags[group_idx][sub_idx]:
+            raise RuntimeError('Parameter packed twice in one batch: '+name)
+        self._param_group_flags[group_idx][sub_idx] = 1
+        if not all(self._param_group_flags[group_idx]):
+            return
+        factor_kind = self._compression_factor_kind(self._num_steps)
+        self._zero_active_padding_for_factor(factor_kind, group_idx)
+        pad_view, shard_view = self._compression_group_buffer_views_for_factor(factor_kind, group_idx)
+        self._overlap_profiler.note_rs_ready(group_idx=group_idx)
+        controller = getattr(self, '_training_graph_controller', None)
+        if controller is not None:
+            controller.note('rs', group_idx)
+        handle = reduce_scatter_comm.collective_async_(
+            'reduceScatter-group-%d' % group_idx, pad_view, shard_view,
+            profiler=self._overlap_profiler, group_idx=group_idx)
+        self._rs_group_handles[group_idx] = handle
+        self._rs_launch_order.append((group_idx, handle))
+
     def _make_hook(self, p):
         @helix_nvtx.hook(self, p)
         def hook(grad):
             name = self._param_names.get(p)
+            training_graph = getattr(self, '_training_graph_controller', None)
+            if training_graph is not None:
+                training_graph.note('gradient', name)
 
             # -------------------------------------------------------下面的代码加上之后 baseline不报NaN-------------------------------------------------------
             # 强制流同步（确保计算指令已发出）
@@ -1640,6 +1675,9 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 self._refresh_push_to_buffer(name, tensor)
                 self._refresh_progress(blocking=False)
             elif self._compression and self._num_steps > self._compression.warmup_steps:
+                encoder = getattr(self, '_backward_encode_graphs', None)
+                if encoder is not None and encoder.on_gradient(p, grad):
+                    return grad
                 factor_kind = self._compression_factor_kind(self._num_steps)
                 self._prepare_active_compression_layout(self._num_steps, factor_kind)
                 compressed_offsets = self._compression_offsets_for_factor(factor_kind)
@@ -1648,6 +1686,8 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 # 调用压缩函数
                 with helix_nvtx.range('compress_param', name=name, source_step=self._num_steps, group_idx=self._param_group_idx[name][0], factor=factor_kind):
                     compressed_vector, _, _ = self._compression.compress(tensor, name, step=self._num_steps)
+                if training_graph is not None:
+                    training_graph.note('encoded', name)
                 # 写入压缩专用 buffer
                 group_idx, start, end = compressed_offsets[name]
 
@@ -1663,29 +1703,9 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                     if actual_end < end:
                         with helix_nvtx.range('padding', group_idx=group_idx):
                             pad_buf[actual_end:end].zero_()
-                    # 标记 flag（复用原有 flag 机制）
-                    # 这里没有和（原有逻辑）一样： 调用pad_grad，而是自己复现了（如果一个组的flag都ok了，说明整个通信组才可以触发通信）
-                    _, sub_idx, _, _ = self._param_group_idx[name]
-                    self._param_group_flags[group_idx][sub_idx] = 1
-                    for flag in self._param_group_flags[group_idx]:
-                        if flag == 0:
-                            return
-                    # 全部 ready，触发通信（用压缩 buffer）
-                    comm_name = 'reduceScatter-group-%d' % group_idx
-                    self._zero_active_padding_for_factor(factor_kind, group_idx)
-                    pad_view, shard_view = self._compression_group_buffer_views_for_factor(
-                        factor_kind, group_idx
-                    )
-                    self._overlap_profiler.note_rs_ready(group_idx=group_idx)
-                    handle = reduce_scatter_comm.collective_async_(
-                        comm_name,
-                        pad_view,
-                        shard_view,
-                        profiler=self._overlap_profiler,
-                        group_idx=group_idx,
-                    )
-                    self._rs_group_handles[group_idx] = handle
-                    self._rs_launch_order.append((group_idx, handle))
+                    if training_graph is not None:
+                        training_graph.note('packed', name)
+                    self._mark_encoded_and_submit_rs(name)
             else:
                 # 原有逻辑，push_to_buffer函数满了，才会返回pad_grad != None
                 new_name, pad_grad, shard_grad = self._push_to_buffer(name, tensor)
@@ -1777,6 +1797,9 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                         raise RuntimeError('Eager AG requires a live completion event for group %d' % group_idx)
                     all_gather_comm.synchronize()
                 self._ag_wait_enqueued[group_idx] = True
+                controller = getattr(self, '_training_graph_controller', None)
+                if controller is not None:
+                    controller.note('ag_wait', group_idx)
                 self._overlap_profiler.note_ag_wait(
                     start_ts=ag_wait_start,
                     end_ts=time.perf_counter(),
@@ -1818,6 +1841,10 @@ class _DistributedOptimizer(torch.optim.Optimizer):
 
     @helix_nvtx.annotate('module_update', ('module_name', 'group_idx'))
     def _update_one_module(self, module, module_name, group_idx):
+        training_graph = getattr(self, '_training_graph_controller', None)
+        if training_graph is not None and training_graph.executing:
+            training_graph.update_module(module_name, group_idx)
+            return
         if (getattr(self, '_forward_update_graphs', None) is not None
                 and self._active_compression_factor is not None):
             self._forward_update_graphs.run(module_name, group_idx)
@@ -2072,6 +2099,9 @@ class _DistributedOptimizer(torch.optim.Optimizer):
                 group_idx=group_idx,
             )
         self._ag_group_handles[group_idx] = handle
+        controller = getattr(self, '_training_graph_controller', None)
+        if controller is not None:
+            controller.note('ag', group_idx)
         return handle
 
     def _validate_eager_ag(self):
@@ -2107,6 +2137,9 @@ class _DistributedOptimizer(torch.optim.Optimizer):
         # 计时（所有 reduce-scatter 通信 + 被 overlap 剩下的尾巴）  = RS_total_time − backward_overlap_time
         self._validate_eager_ag()
         self._step_update_done = False
+        encoder = getattr(self, '_backward_encode_graphs', None)
+        if encoder is not None:
+            encoder.finish_step()
         # 所有RS的同步操作
         rs_sync_start = time.perf_counter()
         strict_profile_sync = (
